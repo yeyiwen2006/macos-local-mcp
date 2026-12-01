@@ -8,10 +8,13 @@ import errno
 import hashlib
 import json
 import os
+from functools import wraps
 from pathlib import Path
 import stat
 import sys
 import tempfile
+from contextlib import contextmanager
+from unicodedata import normalize
 from uuid import uuid4
 
 from .guard import Guard, PROJECT
@@ -19,6 +22,7 @@ from .text_edit import replace_text_bytes
 
 MAX_READ = 1024 * 1024
 MAX_WRITE = 8 * 1024 * 1024
+_PROVENANCE = b"com.apple.provenance"
 
 
 # Destructive file tools refuse these trees even though the current user could
@@ -47,7 +51,7 @@ def _same_file(left: os.stat_result, right: os.stat_result) -> bool:
 
 
 def _has_xattrs(p: Path) -> bool:
-    """Inspect Darwin xattrs natively; Python's os xattr helpers are Linux-only."""
+    """Refuse special xattrs. OS-assigned provenance is checked on the staged copy."""
     if sys.platform != "darwin":
         # Portable tests may run on Linux or Windows; this is not a Darwin check.
         listxattr = getattr(os, "listxattr", None)
@@ -60,15 +64,50 @@ def _has_xattrs(p: Path) -> bool:
     # Darwin sys/xattr.h: ssize_t flistxattr(int, char *, size_t, int).
     list_xattrs.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int]
     list_xattrs.restype = ctypes.c_ssize_t
-    fd = os.open(p, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    fd = os.open(p, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
     try:
         ctypes.set_errno(0)
         size = list_xattrs(fd, None, 0, 0)
         if size < 0:
             raise OSError(ctypes.get_errno(), "Unable to inspect extended attributes", str(p))
+        if size == len(_PROVENANCE) + 1:
+            names = ctypes.create_string_buffer(size)
+            count = list_xattrs(fd, names, size, 0)
+            if count != size:
+                raise OSError("Extended attributes changed during inspection")
+            return names.raw != _PROVENANCE + b"\0"
         return size > 0
     finally:
         os.close(fd)
+
+
+def _provenance(path: Path) -> bytes | None:
+    library = ctypes.CDLL("/usr/lib/libSystem.B.dylib", use_errno=True)
+    read = library.fgetxattr
+    read.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_void_p,
+                     ctypes.c_size_t, ctypes.c_uint32, ctypes.c_int]
+    read.restype = ctypes.c_ssize_t
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    try:
+        size = read(fd, _PROVENANCE, None, 0, 0, 0)
+        if size < 0:
+            error = ctypes.get_errno()
+            if error in (errno.ENOATTR, errno.ENOTSUP):
+                return None
+            raise OSError(error, "Unable to inspect file provenance", str(path))
+        value = ctypes.create_string_buffer(size)
+        if read(fd, _PROVENANCE, value, size, 0, 0) != size:
+            raise OSError("File provenance changed during inspection")
+        return value.raw
+    finally:
+        os.close(fd)
+
+
+def check_provenance(source: Path, staged: Path) -> None:
+    if sys.platform == "darwin":
+        original = _provenance(source)
+        if original is not None and _provenance(staged) != original:
+            raise ValueError("Replacement would discard or change macOS file provenance")
 
 
 def _has_acl(p: Path) -> bool:
@@ -80,7 +119,7 @@ def _has_acl(p: Path) -> bool:
     free_acl = library.acl_free
     free_acl.argtypes = [ctypes.c_void_p]
     free_acl.restype = ctypes.c_int
-    fd = os.open(p, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    fd = os.open(p, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
     try:
         ctypes.set_errno(0)
         acl = get_acl(fd)
@@ -113,6 +152,48 @@ def valid_local_path(value: str) -> Path:
     return lexical_local_path(value).resolve()
 
 
+def within_tree(path: Path, tree: Path) -> bool:
+    if path.is_relative_to(tree):
+        return True
+    if sys.platform == "darwin":
+        # APFS can resolve different spellings of an existing directory to
+        # the same inode. Check identity only for plausible name aliases.
+        name = normalize("NFD", tree.name).casefold()
+        for parent in (path, *path.parents):
+            if normalize("NFD", parent.name).casefold() == name:
+                try:
+                    if parent.samefile(tree):
+                        return True
+                except (FileNotFoundError, NotADirectoryError):
+                    pass
+    return False
+
+
+def _serialized_mutation(method):
+    @wraps(method)
+    def run(self, *args, **kwargs):
+        with self.guard.file_mutation():
+            return method(self, *args, **kwargs)
+    return run
+
+
+@contextmanager
+def _open_regular(path: Path, encoding: str | None = None):
+    before = path.lstat()
+    if not stat.S_ISREG(before.st_mode):
+        raise ValueError("A regular file is required")
+    flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    descriptor = os.open(path, flags | getattr(os, "O_NONBLOCK", 0))
+    with os.fdopen(descriptor, "r" if encoding else "rb", encoding=encoding,
+                   newline="" if encoding else None) as stream:
+        opened = os.fstat(descriptor)
+        if not stat.S_ISREG(opened.st_mode) or not _same_file(opened, before):
+            raise ValueError("File changed while opening; read it again")
+        yield stream, before
+        if _version(os.fstat(descriptor)) != _version(opened) or _version(path.lstat()) != _version(before):
+            raise ValueError("File changed while reading; read it again")
+
+
 class Files:
     def __init__(self, guard: Guard):
         self.guard = guard
@@ -122,14 +203,14 @@ class Files:
         if mutation and lexical.is_symlink():
             raise ValueError("Mutating a symlink is unsupported; choose the actual path explicitly")
         p = valid_local_path(value)
-        if p == self.guard.state or self.guard.state in p.parents:
+        if within_tree(p, self.guard.state):
             raise PermissionError("Service credentials, backups and audit data are local-operator only")
-        if mutation and (p == PROJECT or PROJECT in p.parents):
+        if mutation and within_tree(p, PROJECT):
             raise PermissionError("Use local controls to change this service")
         if mutation:
             for raw in PROTECTED_WRITE_PREFIXES:
                 tree = valid_local_path(raw)
-                if p == tree or tree in p.parents:
+                if within_tree(p, tree):
                     raise PermissionError(
                         f"Refusing to modify credential/sensitive path {tree}; the operator can do this locally"
                     )
@@ -148,7 +229,7 @@ class Files:
             Path("/sbin"),
         ]
         protected.extend(valid_local_path(raw) for raw in PROTECTED_WRITE_PREFIXES)
-        if p == Path("/") or any(p == q or p in q.parents for q in protected):
+        if p == Path("/") or any(within_tree(q, p) for q in protected):
             raise PermissionError("Refusing to move or recycle a protected directory tree")
 
     @staticmethod
@@ -198,11 +279,11 @@ class Files:
         if offset < 0 or not 1 <= length <= MAX_READ:
             raise ValueError("offset must be nonnegative and length 1..1048576")
         p = self.path(path)
-        self.regular(p)
-        with p.open("rb") as f:
+        with _open_regular(p) as (f, _before):
             f.seek(offset)
             data = f.read(length)
             more = bool(f.read(1))
+            self.guard.check()
         return {
             "path": str(p),
             "base64": base64.b64encode(data).decode("ascii"),
@@ -218,13 +299,8 @@ class Files:
         if encoding not in ("utf-8", "utf-8-sig", "utf-16", "gb18030"):
             raise ValueError("Supported encodings: utf-8, utf-8-sig, utf-16, gb18030")
         p = self.path(path)
-        self.regular(p)
         lines, size, next_line = [], 0, None
-        before_path = p.stat()
-        with p.open("r", encoding=encoding, errors="strict", newline="") as f:
-            before = os.fstat(f.fileno())
-            if not _same_file(before, before_path):
-                raise ValueError("File changed while opening; read it again")
+        with _open_regular(p, encoding) as (f, before_path):
             for number in range(1, start_line + max_lines + 1):
                 self.guard.check()
                 line = f.readline(MAX_READ + 1)
@@ -239,8 +315,6 @@ class Files:
                     break
                 lines.append(line)
                 size += len(line)
-            if _version(os.fstat(f.fileno())) != _version(before) or _version(p.stat()) != _version(before_path):
-                raise ValueError("File changed while reading; read it again")
         return {
             "path": str(p),
             "text": "".join(lines),
@@ -252,25 +326,28 @@ class Files:
         }
 
     def backup(self, p: Path) -> str:
-        self.regular(p)
-        folder = self.guard.state / "backups" / uuid4().hex
-        folder.mkdir(parents=True)
-        try:
-            folder.chmod(0o700)
-        except OSError:
-            pass
-        target = folder / "original.bin"
-        with p.open("rb") as src, target.open("xb") as dst:
-            while block := src.read(MAX_READ):
-                self.guard.check()
-                dst.write(block)
-            dst.flush()
-            os.fsync(dst.fileno())
-        (folder / "metadata.json").write_text(
-            json.dumps({"original_path": str(p), "stat": self.info(str(p))}, ensure_ascii=False, indent=2),
-            encoding="utf-8",
-        )
-        return str(target)
+        root = self.guard.state / "backups"
+        root.mkdir(mode=0o700, exist_ok=True)
+        final = root / uuid4().hex
+        with tempfile.TemporaryDirectory(dir=root) as temporary:
+            folder = Path(temporary) / "record"
+            folder.mkdir(mode=0o700)
+            with _open_regular(p) as (src, before), (folder / "original.bin").open("xb") as dst:
+                metadata = {"original_path": str(p), "stat": self.info(str(p))}
+                remaining = before.st_size
+                while remaining:
+                    self.guard.check()
+                    block = src.read(min(MAX_READ, remaining))
+                    if not block:
+                        raise ValueError("File changed during backup; read it again")
+                    dst.write(block)
+                    remaining -= len(block)
+                dst.flush()
+                os.fsync(dst.fileno())
+            (folder / "metadata.json").write_text(
+                json.dumps(metadata, ensure_ascii=False, indent=2), encoding="utf-8")
+            folder.rename(final)
+        return str(final / "original.bin")
 
     @staticmethod
     def ordinary_overwrite(p: Path) -> None:
@@ -283,6 +360,8 @@ class Files:
         immutable = getattr(stat, "UF_IMMUTABLE", 0) | getattr(stat, "SF_IMMUTABLE", 0)
         if flags & immutable:
             raise ValueError("Immutable files cannot be overwritten")
+        if flags:
+            raise ValueError("Overwriting this file would discard its filesystem flags")
         if _has_xattrs(p):
             raise ValueError("File has extended attributes; refusing an overwrite that could discard metadata")
         if sys.platform == "darwin" and _has_acl(p):
@@ -304,6 +383,7 @@ class Files:
 
         return self._write_bytes(path, data, overwrite, expected_modified_ns)
 
+    @_serialized_mutation
     def _write_bytes(self, path: str, data: bytes, overwrite: bool = False,
                      expected_modified_ns: int | None = None,
                      expected_version: str | None = None) -> dict:
@@ -313,11 +393,13 @@ class Files:
         p = self.path(path, mutation=True)
         if not p.parent.exists() or not p.parent.is_dir():
             raise FileNotFoundError(f"Parent directory does not exist: {p.parent}")
-        if p.exists() and not overwrite:
-            raise FileExistsError("File exists; explicitly set overwrite=true after reading it")
-
-        before = p.stat() if p.exists() else None
+        try:
+            before = p.lstat()
+        except FileNotFoundError:
+            before = None
         if before:
+            if not overwrite:
+                raise FileExistsError("File exists; explicitly set overwrite=true after reading it")
             self.regular(p)
             self.ordinary_overwrite(p)
         if expected_modified_ns is not None and (before is None or before.st_mtime_ns != expected_modified_ns):
@@ -325,19 +407,24 @@ class Files:
         if expected_version is not None and (before is None or _version(before) != expected_version):
             raise ValueError("File changed since it was read; read it again before replacing")
 
-        backup = self.backup(p) if before else None
         fd, temp_name = tempfile.mkstemp(prefix=".mcp-", suffix=".tmp", dir=p.parent)
         temp = Path(temp_name)
         try:
             with os.fdopen(fd, "wb") as f:
+                staged = os.fstat(f.fileno())
+                if before and (staged.st_uid, staged.st_gid) != (before.st_uid, before.st_gid):
+                    raise ValueError("Replacing this file would change its owner or group")
                 f.write(data)
                 f.flush()
                 os.fsync(f.fileno())
             if before:
                 os.chmod(temp, stat.S_IMODE(before.st_mode))
+            backup = self.backup(p) if before else None
             self.guard.check()
             if before:
                 self.ordinary_overwrite(p)
+                self.ordinary_overwrite(temp)
+                check_provenance(p, temp)
                 current = p.stat()
                 if _version(current) != _version(before):
                     raise ValueError("File changed during backup; original left untouched")
@@ -366,18 +453,14 @@ class Files:
         self.regular(p)
         self.ordinary_overwrite(p)
         self.guard.check()
-        before_path = p.stat()
-        with p.open("rb") as stream:
-            before = os.fstat(stream.fileno())
-            if _version(before_path) != expected_version or not _same_file(before, before_path):
+        with _open_regular(p) as (stream, before_path):
+            if _version(before_path) != expected_version:
                 raise ValueError("File changed since it was read; read it again before editing")
-            if before.st_size > MAX_WRITE:
+            if before_path.st_size > MAX_WRITE:
                 raise ValueError("Text edit limit is 8 MiB")
             data = stream.read(MAX_WRITE + 1)
             if len(data) > MAX_WRITE:
                 raise ValueError("Text edit limit is 8 MiB")
-            if _version(os.fstat(stream.fileno())) != _version(before) or _version(p.stat()) != expected_version:
-                raise ValueError("File changed while reading; read it again before editing")
         updated, change = replace_text_bytes(data, old_text, new_text, encoding)
         self.guard.check()
         if len(updated) > MAX_WRITE:
@@ -387,16 +470,18 @@ class Files:
             if _version(p.stat()) != expected_version:
                 raise ValueError("File changed while editing; read it again")
             return {"path": str(p), "bytes": len(data), "backup_path": None,
-                    "modified_ns": before.st_mtime_ns, "version": expected_version, **change}
+                    "modified_ns": before_path.st_mtime_ns, "version": expected_version, **change}
         result = self._write_bytes(path, updated, overwrite=True, expected_version=expected_version)
         return {**result, **change}
 
+    @_serialized_mutation
     def mkdir(self, path: str) -> dict:
         p = self.path(path, mutation=True)
         self.guard.check()
         p.mkdir(parents=True, exist_ok=True)
         return {"path": str(p)}
 
+    @_serialized_mutation
     def move(self, source: str, destination: str) -> dict:
         from .moves import rename_noreplace, cross_volume_move
         src = self.path(source, mutation=True)
@@ -404,7 +489,7 @@ class Files:
         self.protect_tree(src)
         if dst.exists() or dst.is_symlink():
             raise FileExistsError("Destination already exists; move never overwrites")
-        if src == dst or src in dst.parents:
+        if within_tree(dst, src):
             raise ValueError("Destination must not be inside the source tree")
         if not dst.parent.is_dir():
             raise FileNotFoundError("Destination parent must already exist")
@@ -417,6 +502,7 @@ class Files:
             return cross_volume_move(self, src, dst)
         return {"source": str(src), "destination": str(dst)}
 
+    @_serialized_mutation
     def recycle(self, path: str) -> dict:
         from send2trash import send2trash
         p = self.path(path, mutation=True)

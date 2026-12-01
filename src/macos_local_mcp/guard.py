@@ -35,20 +35,23 @@ class Guard:
         if (
             self.state.exists()
             and self.state != PROJECT / ".local"
-            and not marker.exists()
             and any(self.state.iterdir())
+            and not marker.exists()
         ):
             raise ValueError("Refusing to use an existing non-service directory as state")
-        self.state.mkdir(parents=True, exist_ok=True)
+        self.state.mkdir(mode=0o700, parents=True, exist_ok=True)
         try:
             self.state.chmod(0o700)
         except OSError:
             pass
-        marker.write_text("macos-local-mcp\n", encoding="utf-8")
         try:
-            marker.chmod(0o600)
-        except OSError:
-            pass
+            fd = os.open(marker, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        except FileExistsError:
+            if marker.is_symlink() or not marker.is_file():
+                raise ValueError("Invalid service state marker")
+        else:
+            with os.fdopen(fd, "w", encoding="utf-8") as stream:
+                stream.write("macos-local-mcp\n")
         self.paused_file = self.state / "PAUSED"
         self.stopped = threading.Event()
         self.lock = threading.RLock()
@@ -56,16 +59,18 @@ class Guard:
         self.hotkey_error = "No global hotkey is registered by design; use Pause.command or service_pause"
 
     def check(self) -> None:
-        if self.stopped.is_set() or self.paused_file.exists():
+        if self.stopped.is_set() or os.path.lexists(self.paused_file):
             raise PermissionError("Service paused locally. The operator must resume it on this Mac.")
 
     def pause(self) -> dict:
         self.stopped.set()
-        self.paused_file.write_text("paused\n", encoding="utf-8")
         try:
-            self.paused_file.chmod(0o600)
-        except OSError:
+            fd = os.open(self.paused_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        except FileExistsError:
             pass
+        else:
+            with os.fdopen(fd, "w", encoding="utf-8") as stream:
+                stream.write("paused\n")
         self.stopped.clear()
         return {"paused": True}
 
@@ -73,7 +78,7 @@ class Guard:
         return {
             "version": __version__,
             "physical_desktop_validation": "pending",
-            "paused": self.stopped.is_set() or self.paused_file.exists(),
+            "paused": self.stopped.is_set() or os.path.lexists(self.paused_file),
             "permissions": "all local files accessible to the current macOS user; desktop input additionally requires Accessibility; local commands require explicit local opt-in",
             "transport": "stdio only; authenticate the remote caller using Secure MCP Tunnel",
             "emergency_pause": "Pause.command or service_pause",
@@ -100,6 +105,21 @@ class Guard:
             path.chmod(0o600)
         except OSError:
             pass
+
+    @contextmanager
+    def file_mutation(self):
+        # Each stdio connection has its own Guard. A version check and its
+        # commit must also be serialized across connections using this state.
+        with self.lock:
+            if os.name == "posix":
+                import fcntl
+                with (self.state / "file-mutation.lock").open("ab") as lock:
+                    fcntl.flock(lock, fcntl.LOCK_EX)
+                    self.check()
+                    yield
+            else:
+                self.check()
+                yield
 
     @contextmanager
     def action(self, name: str, metadata: dict | None = None):

@@ -4,7 +4,7 @@
 
 Give ChatGPT in Chat mode MCP-based access to local files, file writes, screen viewing, and macOS desktop control. The MCP surface is intentionally close to the Windows version, while the desktop backend uses Quartz, the macOS Accessibility API, and macOS privacy permissions.
 
-Current version: 0.3.0.
+Current version: 0.3.1.
 
 ## Permissions and risks
 
@@ -139,7 +139,7 @@ Restore.command      browse/restore automatic file backups (local-only)
 - the original is backed up before replacement;
 - expected_modified_ns can reject stale overwrites;
 - symlinks are not mutation entry points;
-- multiply linked, immutable, and extended-attribute-bearing files are refused by default to avoid losing special metadata during atomic replacement;
+- overwrites preserve mode, owner and group. Multiple hard links, BSD flags, ACLs and resource forks prevent replacement. The only supported extended attribute is OS-assigned `com.apple.provenance` when its original value survives on the staged file;
 - deletion goes to Trash and never falls back to permanent deletion;
 - writes, mkdir, move and Trash refuse well-known credential trees (~/.ssh, ~/.gnupg, ~/.aws, ~/Library/Keychains, ~/Library/Cookies) even though reads stay unrestricted;
 - move_path uses exclusive, no-overwrite renames. Across volumes it copies ordinary files/trees, verifies the source, then uses Trash. Links, special files, hardlinked files and unsupported metadata are refused. If Trash fails, `source_recycled=false` explicitly reports that both copies remain; no permanent deletion is attempted. This is not a filesystem transaction against hostile concurrent changes.
@@ -222,10 +222,10 @@ MIT License. See [LICENSE](LICENSE).
 
 Use `search_files` or `search_text` to narrow the scope, then inspect text with `read_text_file` and pass that exact string `version` as `edit_text_file.expected_version`. Editing requires one unique exact match; reread after a conflict. Changed files are backed up, and untouched bytes, BOM and UTF-16 byte order are retained. Searches have result, scan and time limits; inspect skipped/truncated fields. These three tools do not require command opt-in. See [parameters, encodings and boundaries](docs/file-tools.md).
 
-On macOS, replacement refuses files with ACLs or extended attributes, including resource forks. Failure to inspect either metadata type also refuses the write. Ordinary file mode and executable bits are preserved.
+macOS file tools check metadata before publishing a replacement. If the original has `com.apple.provenance`, the staged file must already carry the same value. Other extended attributes, resource forks and ACLs prevent an overwrite.
 
 ### Local recovery and LaunchAgent
 
 `Restore.command list` lists newest backups first. `restore <index>` restores content only, requests confirmation through stdin when the destination exists, and first backs up that live content. It preserves the current ordinary mode but does not restore historical ownership, ACLs or timestamps; unsafe metadata is refused. It obeys local pause and protected paths.
 
-`LaunchDaemon.command` is a **user LaunchAgent** entry point despite its historical filename; never install it as a root daemon. Point a locally managed plist at the script and use `KeepAlive.SuccessfulExit=false`. Do not start it concurrently with `Start.command`; the existing-process check is not a startup mutex. Its atomic record names the intended Tunnel executable before exec handoff. Keychain/TCC interaction still requires physical-Mac validation.
+`LaunchDaemon.command` is a **user LaunchAgent** entry point. Point the local plist at the script and set `KeepAlive.SuccessfulExit=false`. It shares a process lock with `Start.command`, so each state directory runs one Tunnel. The start script waits for HTTP 200 from the local `/readyz` endpoint. If the wait times out, run `Check.command` to see the current status.

@@ -183,7 +183,9 @@ class _NativeBackend:
         screens = list(self.AppKit.NSScreen.screens())
         if not screens:
             raise DesktopError("No active macOS displays were found.")
-        main = self.AppKit.NSScreen.mainScreen() or screens[0]
+        # AppKit anchors global coordinates to screens[0], even when the
+        # keyboard-focused window (mainScreen) is on another display.
+        main = screens[0]
         main_frame = main.frame()
         main_height = float(main_frame.size.height)
         result = []
@@ -327,12 +329,14 @@ class _NativeBackend:
         chosen = None
         if window_id:
             chosen = next((w for w in candidates if w["window_id"] == window_id), None)
-        if chosen is None and title_text:
-            chosen = next((w for w in candidates if w["title"] == title_text), None)
-        if chosen is None and candidates:
+        elif title_text:
+            matches = [w for w in candidates if w["title"] == title_text]
+            if len(matches) == 1:
+                chosen = matches[0]
+        elif len(candidates) == 1 and len(self._ax_value(app, ax.kAXWindowsAttribute) or []) == 1:
             chosen = candidates[0]
         return {
-            "window_id": window_id or (chosen["window_id"] if chosen else 0),
+            "window_id": chosen["window_id"] if chosen else 0,
             "title": title_text or (chosen["title"] if chosen else ""),
             "modal": bool(modal),
         }
@@ -344,9 +348,6 @@ class _NativeBackend:
         app = self.AppKit.NSRunningApplication.runningApplicationWithProcessIdentifier_(pid)
         if app is None:
             raise DesktopError("Target application is no longer running.")
-        options = getattr(self.AppKit, "NSApplicationActivateIgnoringOtherApps", 1 << 1)
-        app.activateWithOptions_(options)
-
         ax = self.AX
         ax_app = ax.AXUIElementCreateApplication(pid)
         windows = self._ax_value(ax_app, ax.kAXWindowsAttribute) or []
@@ -356,34 +357,32 @@ class _NativeBackend:
             if self._ax_window_id(ax_window) == window_id:
                 candidate = ax_window
                 break
-        if candidate is None and target_title:
-            for ax_window in windows:
-                title = self._ax_value(ax_window, ax.kAXTitleAttribute)
-                if str(title or "") == target_title:
-                    candidate = ax_window
-                    break
-        if candidate is None and len(windows) == 1:
-            candidate = windows[0]
+        if candidate is None:
+            visible = [w for w in self.windows() if w["pid"] == pid]
+            matches = [w for w in windows if self._ax_window_id(w) == 0
+                       and str(self._ax_value(w, ax.kAXTitleAttribute) or "") == target_title]
+            if len(matches) == 1 and sum(w["title"] == target_title for w in visible) == 1:
+                candidate = matches[0]
+            elif len(windows) == len(visible) == 1 and not self._ax_window_id(windows[0]):
+                candidate = windows[0]
         if candidate is None:
             raise DesktopError(
                 "Could not map the selected Quartz window to a unique Accessibility window."
             )
-        if candidate is not None:
-            try:
-                ax.AXUIElementPerformAction(candidate, ax.kAXRaiseAction)
-            except Exception:
-                pass
-            try:
-                ax.AXUIElementSetAttributeValue(candidate, ax.kAXMainAttribute, True)
-            except Exception:
-                pass
+        options = getattr(self.AppKit, "NSApplicationActivateIgnoringOtherApps", 1 << 1)
+        app.activateWithOptions_(options)
+        ax.AXUIElementPerformAction(candidate, ax.kAXRaiseAction)
+        ax.AXUIElementSetAttributeValue(candidate, ax.kAXMainAttribute, True)
 
         deadline = time.monotonic() + 1.0
-        while self.frontmost_pid() != pid:
+        while True:
+            if self.frontmost_window_id() == window_id:
+                focused = self.focused_window_signature(pid)
+                if focused and focused["window_id"] == window_id:
+                    return self.window_record(window_id)
             if time.monotonic() >= deadline:
-                raise DesktopError("macOS refused to activate the target application.")
+                raise DesktopError("macOS did not focus the selected window.")
             time.sleep(0.025)
-        return self.window_record(window_id)
 
     def capture_png(self, bbox: tuple[int, int, int, int]) -> bytes:
         self._require_screen_recording()
@@ -428,12 +427,13 @@ class _NativeBackend:
     def _post(self, event) -> None:
         self.Quartz.CGEventPost(self.Quartz.kCGHIDEventTap, event)
 
-    def mouse_move(self, x: int, y: int) -> None:
+    def mouse_move(self, x: int, y: int, *, dragging: bool = False) -> None:
         q = self.Quartz
-        event = q.CGEventCreateMouseEvent(None, q.kCGEventMouseMoved, (x, y), q.kCGMouseButtonLeft)
+        event_type = q.kCGEventLeftMouseDragged if dragging else q.kCGEventMouseMoved
+        event = q.CGEventCreateMouseEvent(None, event_type, (x, y), q.kCGMouseButtonLeft)
         self._post(event)
 
-    def mouse_button(self, x: int, y: int, button: str, down: bool) -> None:
+    def mouse_button(self, x: int, y: int, button: str, down: bool, click_count: int = 1) -> None:
         q = self.Quartz
         mapping = {
             "left": (q.kCGMouseButtonLeft, q.kCGEventLeftMouseDown, q.kCGEventLeftMouseUp),
@@ -442,6 +442,7 @@ class _NativeBackend:
         }
         mouse_button, down_type, up_type = mapping[button]
         event = q.CGEventCreateMouseEvent(None, down_type if down else up_type, (x, y), mouse_button)
+        q.CGEventSetIntegerValueField(event, q.kCGMouseEventClickState, click_count)
         self._post(event)
 
     def scroll(self, vertical: int, horizontal: int) -> None:
@@ -491,12 +492,11 @@ class _NativeBackend:
 
     def unicode_text(self, text: str) -> None:
         q = self.Quartz
-        raw = text.encode("utf-16-le")
-        units = [int.from_bytes(raw[i:i + 2], "little") for i in range(0, len(raw), 2)]
+        units = len(text.encode("utf-16-le")) // 2
         down = q.CGEventCreateKeyboardEvent(None, 0, True)
         up = q.CGEventCreateKeyboardEvent(None, 0, False)
-        q.CGEventKeyboardSetUnicodeString(down, len(units), units)
-        q.CGEventKeyboardSetUnicodeString(up, len(units), units)
+        q.CGEventKeyboardSetUnicodeString(down, units, text)
+        q.CGEventKeyboardSetUnicodeString(up, units, text)
         self._post(down)
         self._post(up)
 
@@ -554,12 +554,16 @@ class Desktop:
         _integer(hwnd, "hwnd", 1, 2**32 - 1)
         with self._lock:
             self._checkpoint()
+            self.input_target = None
+            self.expected_foreground_hwnd = None
             record = self._backend.focus_window(hwnd)
             identity = self._backend.process_identity(record["pid"])
             signature = self._backend.focused_window_signature(record["pid"]) or {}
-            actual_id = int(signature.get("window_id") or record["window_id"])
+            if (record["window_id"] != hwnd or signature.get("window_id") != hwnd
+                    or self.foreground_window() != hwnd):
+                raise DesktopError("Cannot confirm focus on the selected window.")
             self.input_target = {
-                "window_id": actual_id,
+                "window_id": hwnd,
                 "pid": record["pid"],
                 "title": signature.get("title") or record.get("title") or "",
                 **identity,
@@ -587,7 +591,7 @@ class Desktop:
         if verify_process and not self._process_matches(target):
             return False
         signature = self._backend.focused_window_signature(target["pid"])
-        if not signature:
+        if not signature or not signature.get("window_id"):
             return False
         return bool(
             signature.get("window_id") == target["window_id"]
@@ -637,10 +641,11 @@ class Desktop:
         window_id = self.input_target["window_id"]
         if signature.get("modal"):
             modal_id = signature.get("window_id")
-            if modal_id:
-                window_id = int(modal_id)
-            elif self.foreground_window() != window_id:
+            if not modal_id or self.foreground_window() != modal_id:
                 raise DesktopError("Cannot verify modal window bounds; explicitly focus the dialog.")
+            window_id = int(modal_id)
+        elif signature.get("window_id") != window_id:
+            raise DesktopError("The focused window changed before pointer input.")
         try:
             left, top, right, bottom = self._window_bounds(window_id)
         except DesktopError as exc:
@@ -726,7 +731,8 @@ class Desktop:
                 "foreground_hwnd": foreground,
                 "foreground_pid": foreground_pid,
                 "input_target": self._target_summary(),
-                "input_allowed": self._snapshot_input_allowed(),
+                "input_allowed": (window_id is None or window_id == foreground)
+                                 and foreground != 0 and self._snapshot_input_allowed(),
                 "window_scoped": window_id is not None,
                 "coordinate_space": "quartz_global_points",
                 "coordinate_mapping": "x = left + image_x / scale_x; y = top + image_y / scale_y",
@@ -740,6 +746,9 @@ class Desktop:
 
     def _before_input(self) -> None:
         self._checkpoint()
+        if (self.expected_foreground_hwnd is not None
+                and self.foreground_window() != self.expected_foreground_hwnd):
+            raise DesktopError("Foreground window changed since the screenshot; take a fresh screenshot.")
         self._assert_input_target(verify_process=True)
 
     def _before_pointer_input(self, x: int, y: int) -> None:
@@ -793,11 +802,11 @@ class Desktop:
             self._backend.mouse_move(x, y)
             for index in range(clicks):
                 self._before_pointer_input(x, y)
-                self._backend.mouse_button(x, y, button, True)
+                self._backend.mouse_button(x, y, button, True, index + 1)
                 try:
                     self._checkpoint()
                 finally:
-                    self._backend.mouse_button(x, y, button, False)
+                    self._backend.mouse_button(x, y, button, False, index + 1)
                 if index + 1 < clicks:
                     time.sleep(0.08)
             return {"x": x, "y": y, "button": button, "clicks": clicks}
@@ -828,7 +837,7 @@ class Desktop:
                     if remaining > 0:
                         time.sleep(min(remaining, 0.05))
                     self._before_pointer_input(x, y)
-                    self._backend.mouse_move(x, y)
+                    self._backend.mouse_move(x, y, dragging=True)
                     current_x, current_y = x, y
             finally:
                 self._backend.mouse_button(current_x, current_y, "left", False)
@@ -880,7 +889,7 @@ class Desktop:
         with self._lock:
             self._prepare_input()
             deadline = time.monotonic() + 20
-            for index, char in enumerate(text):
+            for index, char in enumerate(text.replace("\r\n", "\n")):
                 if time.monotonic() > deadline:
                     raise DesktopError(f"Text entry stopped after {index} characters because the 20 second limit elapsed.")
                 self._before_input()

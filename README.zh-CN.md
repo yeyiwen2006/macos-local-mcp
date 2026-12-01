@@ -4,7 +4,7 @@
 
 让 ChatGPT 在 Chat 模式中也可以通过 MCP 读取本机文件、写入文件、查看屏幕并操作 macOS 桌面。这个仓库与 Windows 版保持尽量一致的 MCP 工具接口，但桌面实现使用 macOS 的 Quartz、Accessibility API 和系统隐私权限。
 
-当前版本为 0.3.0。
+当前版本为 0.3.1。
 
 ## 权限与风险
 
@@ -139,7 +139,7 @@ Restore.command      浏览/恢复文件自动备份（仅本机）
 - 覆盖前先保存本地备份；
 - expected_modified_ns 可用于检测读后修改；
 - symlink 不允许作为变更入口；
-- 多硬链接文件、immutable 文件以及带 ACL 或 extended attributes 的文件默认拒绝覆盖，避免原子替换丢失特殊元数据；检查 ACL 或扩展属性失败时也拒绝覆盖；
+- 覆盖保留权限位、所有者和用户组。多硬链接、BSD 文件标志、ACL 和资源分叉会阻止覆盖。扩展属性仅接受系统在新文件上保留原值的 `com.apple.provenance`；
 - 删除只进入 Trash，失败时不会降级成永久删除；
 - 写入、建目录、移动和废纸篓拒绝常见凭据目录（~/.ssh、~/.gnupg、~/.aws、~/Library/Keychains、~/Library/Cookies），读取不受限制；
 - move_path 使用排他重命名防止覆盖；跨卷时复制普通文件/目录树，验证源未变化后移入 Trash。拒绝链接、特殊文件、多硬链接文件及无法保留的特殊元数据。Trash 失败时通过 `source_recycled=false` 明确报告两份副本均保留，不尝试永久删除；这不是针对恶意并发修改的文件系统事务。
@@ -155,7 +155,7 @@ Restore.command      浏览/恢复文件自动备份（仅本机）
 
 ### 窗口级截图与输入边界
 
-`desktop_screenshot(target_window=true)` 仅截取已验证进程/窗口身份的锁定窗口；捕获过程中身份或几何变化会拒绝结果，且不能同时指定 `region`。鼠标输入必须位于当前目标边界内；modal 弹窗使用自身已验证的边界，不再整体豁免，无法识别弹窗边界时拒绝输入。
+`desktop_screenshot(target_window=true)` 截取锁定窗口，捕获前后都会核对进程、窗口和边界。窗口截图与 `region` 互斥。若前台是单独的模态对话框，父窗口截图会返回 `input_allowed=false`。操作对话框前须取得包含它的前台截图。指针须位于目标或已确认对话框的边界内，输入期间切换前台窗口会中止操作。
 
 macOS 的 ACL、File Provider、iCloud、sandbox container 和第三方文件系统语义很多，当前版本不声称覆盖全部特殊元数据场景。
 
@@ -226,4 +226,4 @@ MIT License，详见 [LICENSE](LICENSE)。
 
 `Restore.command list` 按新到旧列出备份；`restore <序号>` 仅恢复内容。目标存在时从标准输入请求确认，并先备份现有内容。保留当前普通权限位，但不恢复历史所有者、ACL 和时间戳，遇到不安全元数据会拒绝。恢复遵守本机暂停和受保护路径规则。
 
-`LaunchDaemon.command` 虽沿用该文件名，但实际为**用户级 LaunchAgent** 入口，不能安装为 root daemon。由本机 plist 指向脚本，并采用 `KeepAlive.SuccessfulExit=false`。不要与 `Start.command` 并发启动：现有实例检查不是启动互斥锁。启动交接前原子记录预期 Tunnel 可执行文件；Keychain/TCC 交互仍需要实机验证。
+`LaunchDaemon.command` 是**用户级 LaunchAgent** 入口。让本机 plist 指向该脚本，设置 `KeepAlive.SuccessfulExit=false`。它和 `Start.command` 共用进程锁，每个状态目录只启动一个 Tunnel。启动脚本等待本机 `/readyz` 返回 HTTP 200。若等待超时，稍后运行 `Check.command` 可查看当前状态。

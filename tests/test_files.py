@@ -87,3 +87,29 @@ def test_recycle_failure_never_deletes_original(tmp_path, monkeypatch):
     with pytest.raises(OSError):
         files.recycle(str(p))
     assert p.exists()
+
+
+@pytest.mark.skipif(os.name != "posix", reason="macOS stdio services share a file lock")
+def test_two_sessions_editing_one_version_commit_once(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    _, first = make_files(tmp_path)
+    _, second = make_files(tmp_path)
+    path = tmp_path / "shared.txt"
+    version = first.write(str(path), "initial")["version"]
+    start = Barrier(2)
+    def edit(files, replacement):
+        start.wait(timeout=5)
+        try:
+            files.edit_text(str(path), "initial", replacement, version)
+        except ValueError as exc:
+            assert "changed" in str(exc)
+            return False
+        return True
+    with ThreadPoolExecutor(2) as pool:
+        outcomes = list(pool.map(edit, (first, second), ("one", "two")))
+    assert sorted(outcomes) == [False, True]
+    assert path.read_text(encoding="utf-8") in {"one", "two"}
+    backups = list((first.guard.state / "backups").glob("*/original.bin"))
+    assert [b.read_bytes() for b in backups] == [b"initial"]

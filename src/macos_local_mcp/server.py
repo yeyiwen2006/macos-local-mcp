@@ -303,11 +303,13 @@ def build_server(guard: Guard | None = None) -> tuple[FastMCP, Runtime]:
             runtime.observation = None
             data, meta = runtime.desktop.screenshot(region, max_width, target_window)
             identifier = uuid4().hex
-            runtime.observation = {
-                "id": identifier,
-                "time": time.monotonic(),
-                "foreground_hwnd": meta["foreground_hwnd"],
-            }
+            if meta["input_allowed"]:
+                g.check()
+                runtime.observation = {
+                    "id": identifier,
+                    "time": time.monotonic(),
+                    "foreground_hwnd": meta["foreground_hwnd"],
+                }
             meta = {
                 **meta,
                 "observation_id": identifier,

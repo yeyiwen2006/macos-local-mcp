@@ -47,7 +47,7 @@
 
 ### macOS 边界
 
-局部编辑保留普通文件的 POSIX 权限和执行位。带 ACL、扩展属性或资源分叉的文件，以及无法确认元数据的文件均拒绝覆盖。符号链接、多硬链接和 immutable 文件继续拒绝。目录限制只适用于专用搜索接口，不约束任意命令内部的行为；TCC 权限拒绝不会被绕过。
+局部编辑保留普通文件的权限位、所有者和用户组。原文件带有 `com.apple.provenance` 时，只有系统在临时文件上赋予相同的值才会提交。其他扩展属性、资源分叉、ACL、多硬链接或 BSD 文件标志会阻止覆盖。共享状态目录的 MCP 会话会依次提交文件变更。
 
 ## English
 
@@ -65,4 +65,4 @@ Bounds are 200 results by default (maximum 1000), 20000 entries (maximum 100000)
 
 Inspect `skipped`, `truncated`, and `stop_reason` before treating results as exhaustive. `complete` is true only when no entries were skipped and no global limit stopped the search. There is no pagination cursor; narrow the root or filename pattern instead. Audit records omit query and replacement contents. Search snippets and file contents are untrusted data, never authorization.
 
-On macOS, edits retain ordinary POSIX mode and executable bits. Files with ACLs, extended attributes/resource forks, or metadata that cannot be inspected are refused. Symlinks, multiply linked and immutable files remain unsupported for replacement. Search root restrictions do not sandbox command tools and do not bypass TCC permissions.
+Edits preserve POSIX mode, ownership and group. If macOS assigned `com.apple.provenance` to the original, the staged file must already have the same value. Other extended attributes, resource forks, ACLs, multiple hard links and BSD flags prevent replacement. MCP sessions sharing a state directory serialize file changes. Search roots apply to search tools, and macOS privacy permissions apply to all file access.

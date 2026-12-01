@@ -2,9 +2,9 @@
 
 [简体中文](README.zh-CN.md) · [English](README.en.md)
 
-**中文：** 让 ChatGPT 在 Chat 模式中也可以通过 MCP 读取本机文件、写入文件、查看屏幕并操作 macOS 桌面。当前版本为 0.3.0。
+**中文：** 让 ChatGPT 在 Chat 模式中也可以通过 MCP 读取本机文件、写入文件、查看屏幕并操作 macOS 桌面。当前版本为 0.3.1。
 
-**English:** Give ChatGPT in Chat mode MCP-based access to local files, file writes, screen viewing, and macOS desktop control. Current version: 0.3.0.
+**English:** Give ChatGPT in Chat mode MCP-based access to local files, file writes, screen viewing, and macOS desktop control. Current version: 0.3.1.
 
 **命令行 / Commands:** `command_start`、`command_poll`、`command_cancel` 支持本机命令、查询和取消，默认关闭，只能在本机授权。可选 Seatbelt `workspace-write` / `read-only` 配置，默认断网，可显式 `network=true`；标准设备和临时目录例外见完整说明。这不是完整权限隔离。
 

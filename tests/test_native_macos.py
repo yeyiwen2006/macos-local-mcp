@@ -46,3 +46,19 @@ def test_native_frontmost_window_probe_is_read_only():
     backend = _NativeBackend()
     assert isinstance(backend.frontmost_pid(), int)
     assert isinstance(backend.frontmost_window_id(), int)
+
+
+def test_quartz_unicode_and_gestures_without_posting_events():
+    backend = _NativeBackend()
+    q = backend.Quartz
+    posted = []
+    backend._post = posted.append
+    text = "中文🙂"
+    backend.unicode_text(text)
+    for event in posted:
+        assert q.CGEventKeyboardGetUnicodeString(event, 4, None, None) == (4, text)
+    assert len(posted) == 2
+    backend.mouse_button(0, 0, "left", True, 2)
+    assert q.CGEventGetIntegerValueField(posted[-1], q.kCGMouseEventClickState) == 2
+    backend.mouse_move(1, 1, dragging=True)
+    assert q.CGEventGetType(posted[-1]) == q.kCGEventLeftMouseDragged

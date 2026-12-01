@@ -68,7 +68,7 @@ def test_modal_pointer_input_uses_dialog_bounds_not_blanket_exemption():
 def test_unknown_modal_bounds_fail_closed():
     desktop, backend = locked_window()
     backend.focused = {"window_id": 0, "title": "Save", "modal": True}
-    with pytest.raises(DesktopError, match="modal window bounds"):
+    with pytest.raises(DesktopError, match="locked"):
         desktop.click(1000, 200)
     assert backend.events == []
 
@@ -129,8 +129,8 @@ def test_bounds_are_refetched_when_window_moves():
 def test_drag_rechecks_computed_points_when_window_moves():
     desktop, backend = locked_window()
     original_move = backend.mouse_move
-    def move_then_shrink(x, y):
-        original_move(x, y)
+    def move_then_shrink(x, y, *, dragging=False):
+        original_move(x, y, dragging=dragging)
         backend._windows[0]["right"] = 100
     backend.mouse_move = move_then_shrink
     with pytest.raises(DesktopError, match="outside the locked target window"):

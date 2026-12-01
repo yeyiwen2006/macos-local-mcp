@@ -96,10 +96,10 @@ class FakeBackend:
         self.events.append(("capture_window", window_id))
         return png(800, 600)
 
-    def mouse_move(self, x, y):
+    def mouse_move(self, x, y, *, dragging=False):
         self.events.append(("move", x, y))
 
-    def mouse_button(self, x, y, button, down):
+    def mouse_button(self, x, y, button, down, click_count=1):
         self.events.append(("button", x, y, button, down))
 
     def held_inputs(self):
@@ -299,3 +299,23 @@ def test_screenshot_coordinate_mapping_uses_quartz_points():
     assert meta["coordinate_space"] == "quartz_global_points"
     assert meta["output_width"] == 100
     assert meta["scale_x"] == pytest.approx(0.5)
+
+
+def test_unsuccessful_focus_clears_previous_lock():
+    desktop, backend = locked_desktop()
+    backend._windows.append({**backend.window_record(10), "hwnd": 12, "window_id": 12})
+    backend.focus_window = backend.window_record
+    with pytest.raises(DesktopError, match="confirm focus"):
+        desktop.focus_window(12)
+    assert desktop.target_summary() is None
+
+
+def test_parent_window_capture_cannot_authorize_input_to_modal():
+    desktop, backend = locked_desktop()
+    desktop.expected_foreground_hwnd = 10
+    backend.focused = {"window_id": 11, "title": "Save", "modal": True}
+    _, meta = desktop.screenshot(target_window=True)
+    assert not meta["input_allowed"]
+    with pytest.raises(DesktopError, match="since the screenshot"):
+        desktop.type_text("x")
+    assert ("text", "x") not in backend.events

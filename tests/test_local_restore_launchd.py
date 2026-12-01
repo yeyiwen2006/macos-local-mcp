@@ -11,6 +11,7 @@ from macos_local_mcp.files import Files
 from macos_local_mcp.guard import Guard, PROJECT
 from macos_local_mcp.restore import backup_records, restore_record
 import macos_local_mcp.launchd as launchd
+from macos_local_mcp import connection
 
 
 @pytest.fixture
@@ -106,7 +107,7 @@ def launch_paths(tmp_path):
     state = tmp_path / "state"
     tools = state / "tools"
     tools.mkdir(parents=True)
-    executable = tools / "fake-tunnel"
+    executable = tools / "tunnel-client"
     executable.write_text("not executed", encoding="utf-8")
     executable.chmod(0o700)
     return state, executable, state / "health-test.url"
@@ -160,3 +161,56 @@ def test_launch_health_path_is_bounded_to_private_state(tmp_path, monkeypatch):
     with pytest.raises(ValueError, match="Health file"):
         launchd.exec_tunnel(str(executable), str(tmp_path / "outside.url"), state)
     assert not (state / "running.json").exists()
+
+
+@pytest.mark.skipif(os.name != "posix", reason="macOS process lock")
+def test_second_launcher_leaves_active_record_and_health_file_alone(tmp_path, monkeypatch):
+    state, executable, health = launch_paths(tmp_path)
+    health.write_text("existing health URL", encoding="utf-8")
+    monkeypatch.setattr(launchd.os, "execv", lambda *_: pytest.fail("duplicate launch"))
+    with launchd._instance_lock(state) as acquired:
+        assert acquired
+        launchd.exec_tunnel(str(executable), str(health), state)
+    assert health.read_text(encoding="utf-8") == "existing health URL"
+
+
+def test_health_queries_readiness_and_propagates_failure(tmp_path, monkeypatch):
+    from unittest.mock import Mock
+    _, _, health = launch_paths(tmp_path)
+    health.write_text("http://127.0.0.1:54321", encoding="utf-8")
+    connection = Mock()
+    monkeypatch.setattr(launchd.http.client, "HTTPConnection", lambda *a, **kw: connection)
+    connection.getresponse.return_value.status = 503
+    with pytest.raises(OSError, match="503"):
+        launchd.check_ready(health)
+    connection.request.assert_called_once_with("GET", "/readyz")
+    connection.getresponse.return_value.status = 200
+    launchd.check_ready(health)
+
+
+def test_reconfiguration_publishes_only_after_keychain_success(tmp_path, monkeypatch):
+    from unittest.mock import Mock
+    saved = tmp_path / "connection.json"
+    saved.write_text('{"tunnel_id":"tunnel_old"}', encoding="utf-8")
+    keychain = Mock()
+    monkeypatch.setattr(connection.subprocess, "run", keychain)
+    keychain.return_value.returncode = 1
+    with pytest.raises(ValueError, match="Keychain"):
+        connection.configure(tmp_path, "tunnel_new", b"example")
+    assert json.loads(saved.read_text()) == {"tunnel_id": "tunnel_old"}
+    keychain.return_value.returncode = 0
+    connection.configure(tmp_path, "tunnel_new", b"example")
+    assert keychain.call_args.args[0] == ["/usr/bin/security", "-i"]
+    assert json.loads(saved.read_text()) == {"tunnel_id": "tunnel_new", "keychain_scope": "tunnel"}
+
+
+@pytest.mark.parametrize("scope,account", [(None, "operator"), ("tunnel", "tunnel_test")])
+def test_existing_and_scoped_keychain_accounts(tmp_path, monkeypatch, scope, account):
+    from unittest.mock import Mock
+    (tmp_path / "connection.json").write_text(
+        json.dumps({"tunnel_id": "tunnel_test", "keychain_scope": scope}), encoding="utf-8")
+    monkeypatch.setenv("USER", "operator")
+    read = Mock(return_value="example\n")
+    monkeypatch.setattr(connection.subprocess, "check_output", read)
+    assert connection.tunnel_environment(tmp_path)["CONTROL_PLANE_API_KEY"] == "example"
+    assert read.call_args.args[0][-3:] == ["-a", account, "-w"]

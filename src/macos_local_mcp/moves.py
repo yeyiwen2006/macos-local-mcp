@@ -15,7 +15,7 @@ import stat
 import sys
 import tempfile
 
-from .files import MAX_READ, _has_acl, _has_xattrs, _same_file, _version
+from .files import MAX_READ, _has_acl, _has_xattrs, _same_file, _version, check_provenance
 
 
 def rename_noreplace(source: Path, destination: Path) -> None:
@@ -130,6 +130,7 @@ def _verify_copy_metadata(files, source: Path, staged: Path, before: dict[str, s
             raise ValueError("Source changed while verifying the copy")
         if (st.st_mode, st.st_uid, st.st_gid) != _copy_metadata(staged / relative):
             raise ValueError("Copy would change file type, mode or ownership; original left untouched")
+        check_provenance(original, staged / relative)
 
 
 def cross_volume_move(files, source: Path, destination: Path) -> dict:

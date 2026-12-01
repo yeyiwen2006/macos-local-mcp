@@ -58,7 +58,7 @@ def permission_status() -> dict:
         "platform": "darwin",
         "accessibility": accessibility,
         "screen_recording": screen,
-        "ready_for_desktop_input": accessibility,
+        "ready_for_desktop_input": accessibility and screen,
         "ready_for_screenshot": screen,
     }
 

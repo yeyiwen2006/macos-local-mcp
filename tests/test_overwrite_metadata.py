@@ -142,6 +142,17 @@ def test_multiple_hardlinks_still_refuse_overwrite(sample):
 native = pytest.mark.skipif(sys.platform != "darwin", reason="Actual macOS metadata; exercised on macOS CI")
 
 
+def test_replacement_requires_the_original_provenance(sample, monkeypatch):
+    files, path = sample
+    monkeypatch.setattr(module.sys, "platform", "darwin")
+    monkeypatch.setattr(module, "_has_xattrs", lambda p: False)
+    monkeypatch.setattr(module, "_has_acl", lambda p: False)
+    monkeypatch.setattr(module, "_provenance", lambda p: b"origin" if p == path else b"other")
+    with pytest.raises(ValueError, match="provenance"):
+        files.write(str(path), "new", overwrite=True)
+    assert path.read_bytes() == b"old"
+
+
 @native
 @pytest.mark.parametrize("attribute", ["com.example.mcp-test", "com.apple.ResourceFork"])
 def test_native_xattr_and_resource_fork_are_rejected(sample, attribute):

@@ -1,6 +1,11 @@
 #!/bin/bash
 set -euo pipefail
+umask 077
 cd "$(dirname "$0")"
+if [ ! -x .venv/bin/python ]; then
+  echo "Run ./Setup.command first." >&2
+  exit 1
+fi
 mkdir -p .local
 chmod 700 .local
 
@@ -17,14 +22,6 @@ if [ -z "$RUNTIME_KEY" ]; then
   exit 1
 fi
 
-python3 - "$TUNNEL_ID" <<'PY'
-import json, os, sys
-path = os.path.join('.local', 'connection.json')
-with open(path, 'w', encoding='utf-8') as f:
-    json.dump({'tunnel_id': sys.argv[1]}, f)
-os.chmod(path, 0o600)
-PY
-
-security add-generic-password -U -s "macos-local-mcp-runtime" -a "$USER" -w "$RUNTIME_KEY" >/dev/null
+printf '%s' "$RUNTIME_KEY" | .venv/bin/python -m macos_local_mcp.connection "$TUNNEL_ID"
 unset RUNTIME_KEY
 echo "Saved Tunnel ID locally and runtime key in macOS Keychain."

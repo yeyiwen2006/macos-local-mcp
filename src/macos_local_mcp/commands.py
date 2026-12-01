@@ -25,7 +25,7 @@ from uuid import uuid4
 
 import psutil
 
-from .files import Files
+from .files import Files, within_tree
 from .guard import Guard, PROJECT
 
 MAX_RUNNING = 4
@@ -327,7 +327,7 @@ class Commands:
         if not isinstance(value, str) or not value or "\0" in value or not Path(value).is_absolute():
             raise ValueError("An absolute local path is required; no shell expansion")
         resolved = self.files.path(value)
-        if resolved == PROJECT or PROJECT in resolved.parents:
+        if within_tree(resolved, PROJECT):
             raise PermissionError("Command entry points and cwd cannot use service-protected paths")
         # Validate resolved destinations, but preserve executable symlinks so a
         # virtualenv/Homebrew interpreter retains its invocation-path semantics.
@@ -367,7 +367,7 @@ class Commands:
                 raise PermissionError("Commands are disabled. Enable locally with Enable-Commands.command")
             if os.name != "posix":
                 raise OSError("Command execution requires macOS/POSIX")
-            exe, directory = self._path(executable), self._path(cwd)
+            exe, directory = self._path(executable), self._path(cwd).resolve(strict=True)
             if not exe.is_file() or not os.access(exe, os.X_OK):
                 raise ValueError("executable must be an existing executable regular file")
             if not directory.is_dir():
@@ -495,11 +495,11 @@ class Commands:
         _integer(stderr_offset, "stderr_offset", 0, MAX_OUTPUT_CHARS)
         _integer(max_chars, "max_chars", 1, 65536)
         _integer(wait_seconds, "wait_seconds", 0, 10)
-        with self.guard.action("command_poll", {"job_id": job_id}):
-            job = self._lookup(job_id)
-        job.done.wait(wait_seconds)  # Never hold the guard while waiting.
         self.guard.check()
-        return job.snapshot(stdout_offset, stderr_offset, max_chars)
+        job = self._lookup(job_id)
+        job.done.wait(wait_seconds)  # Never hold the guard while waiting.
+        with self.guard.action("command_poll", {"job_id": job.identifier}):
+            return job.snapshot(stdout_offset, stderr_offset, max_chars)
 
     def cancel(self, job_id: str) -> dict:
         job = self._lookup(job_id)
