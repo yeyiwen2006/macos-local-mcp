@@ -700,7 +700,7 @@ class Desktop:
                 raise DesktopError("Foreground focus changed during capture; take a fresh screenshot.")
 
             from PIL import Image
-            image = Image.open(io.BytesIO(data))
+            image = Image.open(io.BytesIO(data), formats=("PNG",))
             try:
                 width_points = bbox[2] - bbox[0]
                 height_points = bbox[3] - bbox[1]

@@ -11,7 +11,7 @@ license = "MIT"
 readme = "README.md"
 dependencies = [
   "mcp==1.30.0",
-  "Pillow==12.3.0",
+  "Pillow==13.0.0",
   "Send2Trash==2.1.0",
   "psutil==7.1.0",
   "pyobjc-framework-Quartz>=12.2.1,<13; sys_platform == 'darwin'",
