@@ -2,10 +2,8 @@
 set -euo pipefail
 umask 077
 cd "$(dirname "$0")"
-if [ ! -x .venv/bin/python ]; then
-  echo "Run ./Setup.command first." >&2
-  exit 1
-fi
+PYTHON="$PWD/.venv/bin/python"
+[ -x "$PYTHON" ] || PYTHON=python3
 mkdir -p .local
 chmod 700 .local
 
@@ -22,6 +20,6 @@ if [ -z "$RUNTIME_KEY" ]; then
   exit 1
 fi
 
-printf '%s' "$RUNTIME_KEY" | .venv/bin/python -m macos_local_mcp.connection "$TUNNEL_ID"
+printf '%s' "$RUNTIME_KEY" | "$PYTHON" src/macos_local_mcp/connection.py "$TUNNEL_ID"
 unset RUNTIME_KEY
 echo "Saved Tunnel ID locally and runtime key in macOS Keychain."

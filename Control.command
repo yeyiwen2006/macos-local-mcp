@@ -1,6 +1,6 @@
 #!/bin/bash
-set -euo pipefail
-cd "$(dirname "$0")"
+set -uo pipefail
+cd "$(dirname "$0")" || exit 1
 while true; do
   echo
   echo "macOS Local MCP"
@@ -15,7 +15,7 @@ while true; do
   echo "9  Exit"
   echo "10 Enable local commands (explicit approval)"
   echo "11 Disable local commands"
-  read -r -p "> " choice
+  read -r -p "> " choice || exit 0
   case "$choice" in
     1) ./Configure.command ;;
     2) ./Permissions.command ;;

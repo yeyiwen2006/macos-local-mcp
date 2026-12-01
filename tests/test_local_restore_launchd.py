@@ -4,6 +4,8 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+import shutil
+import subprocess
 
 import pytest
 
@@ -101,6 +103,22 @@ def test_shell_wrappers_leave_stdin_and_use_exec_handoff():
     assert "<<" not in restore
     assert "sleep 0.2" not in daemon
     assert 'exec "$PYTHON" -m macos_local_mcp.launchd' in daemon
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Finder shell entry points")
+def test_controls_before_virtualenv_setup(tmp_path):
+    for name in ("Configure.command", "Control.command", "Start.command"):
+        shutil.copy2(PROJECT / name, tmp_path / name)
+    helper = tmp_path / "src/macos_local_mcp/connection.py"
+    helper.parent.mkdir(parents=True)
+    helper.write_text("import sys\nassert sys.argv[1:] == ['tunnel_test']\n"
+                      "assert sys.stdin.read() == 'example'\n", encoding="utf-8")
+    subprocess.run(["/bin/bash", "Configure.command"], cwd=tmp_path, input="tunnel_test\nexample\n",
+                   text=True, capture_output=True, check=True)
+    menu = subprocess.run(["/bin/bash", "Control.command"], cwd=tmp_path, input="3\n9\n",
+                          text=True, capture_output=True, check=True)
+    assert "Run ./Setup.command first" in menu.stderr
+    assert menu.stdout.count("macOS Local MCP") == 2
 
 
 def launch_paths(tmp_path):
